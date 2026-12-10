@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from .agents import CaseContext
@@ -20,7 +21,9 @@ CLAIM_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 HIGH = 0.9
+CONFLICT = 0.85
 LOW = 0.3
+TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
 def read_claim(message: str) -> set[str]:
@@ -30,6 +33,14 @@ def read_claim(message: str) -> set[str]:
 
 def money(value: float) -> float:
     return round(float(value) + 1e-9, 2)
+
+
+def parse_time(value: str | None) -> datetime | None:
+    """Gateway timestamps (``YYYY-MM-DD HH:MM:SS``) or case ISO timestamps (``...T...Z``)."""
+    if not value:
+        return None
+    text = value.replace("T", " ").rstrip("Z")[:19]
+    return datetime.strptime(text, TIME_FORMAT)
 
 
 @dataclass
@@ -130,3 +141,108 @@ def decide_payment(ctx: CaseContext) -> Decision:
         return Decision("unsupported_claim", "no_action", 0.8, ["PAYMENT_MATCHES_ORDER_TOTAL"],
                         actions=["INFORM_CUSTOMER"], cite=cite)
     return insufficient(cite, "PAYMENT_TOTAL_UNEXPLAINED")
+
+
+def decide_refund(ctx: CaseContext) -> Decision:
+    """Existing refund record: failed -> re-issue; pending within SLA -> inform only."""
+    cite = ["order", "refunds", "policy:refund_sla"]
+    if any(key not in ctx.evidence for key in cite):
+        return insufficient([k for k in cite if k in ctx.evidence], "SOURCE_UNAVAILABLE")
+    refund = ctx.evidence["refunds"].data["refunds"][-1]
+    status = str(refund.get("status", "")).lower()
+    if status == "failed":
+        causes = ["REFUND_PROVIDER_FAILURE"]
+        reason = re.sub(r"[^A-Z0-9_]", "_", str(refund.get("failure_reason") or "").upper())
+        if len(reason) >= 3 and reason[0].isalpha():
+            causes.append(reason)
+        return Decision(
+            "refund_failed", "action_required", HIGH, causes,
+            parties=[{"party_type": "payment_provider", "party_id": None}],
+            refund_lines=[{"reason_code": "REISSUE_FAILED_REFUND",
+                           "amount_brl": money(refund["amount"]),
+                           "entity_id": refund["refund_id"]}],
+            actions=["REISSUE_REFUND", "NOTIFY_CUSTOMER"],
+            cite=cite,
+        )
+    if status == "pending":
+        received = parse_time(ctx.case.get("received_at"))
+        expected_by = parse_time(refund.get("expected_by"))
+        if received and expected_by and received <= expected_by:
+            return Decision("refund_pending", "no_action", HIGH, ["REFUND_WITHIN_SLA"],
+                            actions=["INFORM_CUSTOMER_EXPECTED_DATE"], cite=cite)
+        return Decision("refund_pending", "needs_investigation", 0.5, ["REFUND_PAST_SLA"],
+                        parties=[{"party_type": "payment_provider", "party_id": None}],
+                        actions=["ESCALATE_TO_PAYMENT_PROVIDER"], cite=cite)
+    return insufficient(cite, "REFUND_STATUS_UNKNOWN")
+
+
+def decide_delivery(ctx: CaseContext, order_id: str) -> Decision:
+    """Late or not, by calendar day; responsibility by handoff datetime vs shipping limit."""
+    order = ctx.evidence.get("order")
+    shipment = ctx.evidence.get("shipment")
+    policy = ctx.evidence.get("policy:late_delivery")
+    if order is None or shipment is None or policy is None:
+        present = [k for k in ("order", "shipment", "policy:late_delivery") if k in ctx.evidence]
+        return insufficient(present, "SOURCE_UNAVAILABLE")
+    if shipment.data.get("found") is False or not shipment.data.get("delivered_at"):
+        return insufficient(["order", "shipment"], "DELIVERY_NOT_CONFIRMED")
+
+    conflicts: list[dict[str, Any]] = []
+    cite_extra: list[str] = []
+    order_delivered = order.data.get("order_delivered_customer_date")
+    delivered = shipment.data["delivered_at"]
+    if order_delivered and order_delivered != delivered:
+        selected = "shipment" if "policy:data_sources" in ctx.evidence else None
+        conflicts.append({
+            "field": "delivered_at",
+            "sources": ["order.order_delivered_customer_date", "shipment.delivered_at"],
+            "selected_source": "shipment.delivered_at" if selected else None,
+            "resolution_code": "CARRIER_TRACKING_AUTHORITATIVE" if selected
+            else "UNRESOLVED_NO_POLICY",
+        })
+        cite_extra.append("policy:data_sources")
+        if not selected:
+            return insufficient(["order", "shipment"], "DELIVERY_DATE_CONFLICT_UNRESOLVED")
+    estimated = order.data.get("order_estimated_delivery_date") or shipment.data.get(
+        "estimated_delivery_date")
+    delivered_at, estimated_at = parse_time(delivered), parse_time(estimated)
+    if delivered_at is None or estimated_at is None:
+        return insufficient(["order", "shipment"], "DELIVERY_DATES_MISSING")
+    confidence = CONFLICT if conflicts else HIGH
+
+    if delivered_at.date() <= estimated_at.date():
+        return Decision(
+            "unsupported_claim", "no_action", confidence, ["DELIVERED_ON_TIME"],
+            actions=["INFORM_CUSTOMER"],
+            cite=["order", "shipment", "policy:late_delivery", *cite_extra],
+            conflicts=conflicts,
+        )
+
+    items = items_of(ctx)
+    if "items" not in ctx.evidence or not items:
+        return insufficient(["order", "shipment"], "ITEMS_UNAVAILABLE")
+    handed = parse_time(shipment.data.get("handed_to_carrier_at"))
+    limits = [(parse_time(i["shipping_limit_date"]), i) for i in items if i.get(
+        "shipping_limit_date")]
+    if handed is None or not limits:
+        return insufficient(["order", "shipment", "items"], "HANDOFF_DATES_MISSING")
+    latest_limit = max(limit for limit, _ in limits)
+    freight = money(sum(i["freight_value"] for i in items))
+    line = {"reason_code": "LATE_DELIVERY_FREIGHT_REFUND", "amount_brl": freight,
+            "entity_id": order_id}
+    cite = ["order", "items", "shipment", "policy:late_delivery", *cite_extra]
+    if handed > latest_limit:
+        sellers = list(dict.fromkeys(i["seller_id"] for limit, i in limits if handed > limit))
+        return Decision(
+            "late_delivery_seller", "action_required", confidence, ["SELLER_LATE_HANDOFF"],
+            parties=[{"party_type": "seller", "party_id": s} for s in sellers],
+            refund_lines=[line], actions=["REFUND_FREIGHT", "NOTIFY_SELLER"],
+            cite=cite, conflicts=conflicts,
+        )
+    return Decision(
+        "late_delivery_logistics", "action_required", confidence, ["CARRIER_DELAY"],
+        parties=[{"party_type": "logistics_provider",
+                  "party_id": shipment.data.get("carrier_id")}],
+        refund_lines=[line], actions=["REFUND_FREIGHT", "ESCALATE_TO_CARRIER"],
+        cite=cite, conflicts=conflicts,
+    )
