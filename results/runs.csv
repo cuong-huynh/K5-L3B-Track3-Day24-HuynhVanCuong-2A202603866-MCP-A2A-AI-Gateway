@@ -1,0 +1,2 @@
+at,note,solver,workflow_sha,cases,requests,server_calls,cache_hits,retries,failures,fallback_cases
+2026-12-10T06:56:54Z,dev,workflow.solve_case,0a481adbbf7a,100,264,264,0,0,0,0
