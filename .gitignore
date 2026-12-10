@@ -30,6 +30,7 @@ traces/*
 !traces/.gitkeep
 dist/*
 !dist/.gitkeep
+review/
 *.zip
 # The submission ZIP is committed to the fork and graded from there.
 !submission/submission.zip

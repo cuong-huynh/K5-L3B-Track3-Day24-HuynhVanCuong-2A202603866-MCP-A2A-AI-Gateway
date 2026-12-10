@@ -202,8 +202,64 @@ Bài là **mô phỏng**. Với mỗi phần, nêu một hệ quả cụ thể c
   số liệu với `results/runs.csv` và tự chịu trách nhiệm giải thích từng dòng code.
 - **Tài liệu:** `README.md`, `docs/GUIDE.md`, `docs/mock-server.md`, `docs/resilience.md`,
   `RUBRIC.md`, `contracts/scoring/scoring-policy-v2.json`, schema `l3a-output-v2`, `trace-event-v1`.
+  Bonus: `docs/advanced/01-mcp-apps.md`, `docs/advanced/02-ag-ui.md`, spec + `basic-host` của
+  [ext-apps](https://github.com/modelcontextprotocol/ext-apps), mã nguồn `mcp.server.apps` và
+  `ag_ui.core` trong `.venv`.
 - **Người:** không trao đổi với bạn học về bài này.
 
 ## 6. Bonus (nếu làm)
 
-Không làm.
+Làm cả hai. Code ở [`advanced/`](../../advanced/README.md) (có README cách chạy), không sửa
+`solve_case` hay artefact nộp bài. `python -m pytest advanced/tests -q` → **13 passed**
+(8 MCP Apps, 5 AG-UI), đều dùng client in-process `from mcp import Client`.
+
+### 6.1 MCP Apps: server `case-review`
+
+- `review_case(case_id)` gắn `_meta.ui.resourceUri = ui://case-review/review.html`; resource trả
+  MIME `text/html;profile=mcp-app`. `structuredContent` gồm assessment, refund + `refund_lines`,
+  `responsible_parties`, `data_conflicts`, timeline trace và từng `evidence_ref` kèm agent đã
+  `tool_result_consumed` nó; ref không có consume → `không liên kết` (test bằng output giả có 1 ref
+  mồ côi). Có `content` text cho host không hỗ trợ Apps.
+- `flag_case` chỉ cho UI (`visibility=["app"]`, basic-host không liệt kê nó cho model), ghi
+  `review/flags.jsonl`, idempotent; `list_cases`, `list_flagged` cho model.
+- Server chỉ đọc `outputs/` + `traces/`; `case_id` qua `CASE_ID_PATTERN` (test `../secrets`,
+  `..\.env` đều bị từ chối, không tạo file), `reason_code` qua regex. UI không dùng `innerHTML`,
+  không tải CDN, chỉ nhận message từ `window.parent`.
+- Demo trong `examples/basic-host` của ext-apps: duyệt 007 (insufficient_evidence), 021 (data
+  conflict), 043 (bên chịu trách nhiệm chưa chắc) và flag 043 `NEEDS_HUMAN_APPROVAL`; bấm lần hai
+  UI báo "đã có (idempotent)", `flags.jsonl` vẫn 1 dòng.
+
+![case 021 trong basic-host](../../advanced/screenshots/mcp-apps-case-021.png)
+![evidence refs + timeline của 021](../../advanced/screenshots/mcp-apps-case-021-timeline.png)
+![case 043 đã flag](../../advanced/screenshots/mcp-apps-case-043-flagged.png)
+
+### 6.2 AG-UI: timeline điều tra + chat
+
+- `ObservingSource` bọc nguồn MCP **dưới** `ResilientGateway`, nên mỗi lần thử là một nhóm
+  `TOOL_CALL_START/ARGS/END/RESULT`; retry hiện thành hai tool call (lần 1 lỗi 503, lần 2 ok).
+  `TOOL_CALL_RESULT` chỉ mang `{attempt, ok, evidence_ref, domain, found}`. `ObservingTrace` ghi
+  trace vào `traces/agui-trace.jsonl` (tách khỏi trace nộp bài) rồi phát `STEP_*` và
+  `STATE_DELTA add /timeline/-`; output cuối là `replace /output` + tin nhắn tóm tắt.
+- 4 test theo đề + 1 biến thể: thứ tự event (fault 0 và fault 0.4), dựng lại state từ
+  `STATE_SNAPSHOT` + mọi `STATE_DELTA` ra `status="done"` và đủ 5 loại event workflow, câu hỏi tiếp
+  theo cùng `threadId` trả lời từ output (thread khác thì báo chưa có kết quả), solver ném
+  `NotImplementedError` → stream kết thúc bằng `RUN_ERROR` có tên lỗi.
+- Chat trả lời bằng luật trên output (không gọi LLM), nên không thể bịa ngoài output.
+- Demo với `day24 mock-server --fault-rate 0.05`: case 012 có `get_refunds` lỗi 503 rồi thành công ở
+  lần thử 2 (`retries 1`), run vẫn `done`.
+
+![AG-UI: retry trong stream](../../advanced/screenshots/agui-fault005-retry.png)
+![AG-UI: timeline + chat](../../advanced/screenshots/agui-chat.png)
+
+### 6.3 Câu hỏi thảo luận (ngắn)
+
+- **Tách server duyệt khỏi Evidence Gateway:** gateway là nguồn bằng chứng có audit, chỉ đọc theo
+  scope case; server duyệt là quyền của người vận hành (flag, ghi file). Gộp lại thì UI có thể chạm
+  dữ liệu thô và audit lẫn hành vi người với agent.
+- **Khi nào người duyệt trước khi hoàn tiền:** confidence < 0.9, có `data_conflicts`, số tiền lớn
+  (vd. hoàn toàn bộ đơn), hoặc `responsible_parties` là seller/logistics (đòi tiền bên thứ ba).
+- **Không đi qua `postMessage` / SSE:** `.env`, API key, prompt, chain-of-thought, dữ liệu thô của
+  tool (thông tin khách, thanh toán); chỉ gửi kết luận và `evidence_ref`.
+- **Snapshot vs delta:** delta cho từng bước; gửi lại snapshot khi bắt đầu run mới hoặc client nối
+  lại. Người dùng đóng tab thì generator bị huỷ và task điều tra bị `cancel()` (khối `finally`
+  trong `service.py`).
