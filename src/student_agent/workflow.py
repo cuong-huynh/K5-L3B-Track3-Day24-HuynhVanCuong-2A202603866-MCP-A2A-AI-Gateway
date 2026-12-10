@@ -6,21 +6,23 @@ from .resilience import ResilientGateway
 from .trace import TraceWriter
 
 
+async def probe_case(case: dict[str, Any], gateway: ResilientGateway) -> dict[str, Any]:
+    """CP2 exploration: fetch the core evidence of one case and return the raw data."""
+    cid = case["case_id"]
+    order_ids = case.get("referenced_order_ids") or []
+    if not order_ids:
+        return {"case_id": cid, "order_ids": []}
+    order_id = order_ids[0]
+    result: dict[str, Any] = {"case_id": cid, "order_id": order_id}
+    for tool in ("get_order", "get_payments", "get_shipment"):
+        evidence = await gateway.call(tool, case_id=cid, order_id=order_id)
+        result[tool] = {"evidence_ref": evidence["evidence_ref"], "data": evidence["data"]}
+    return result
+
+
 async def solve_case(
     case: dict[str, Any], gateway: ResilientGateway, trace: TraceWriter
 ) -> dict[str, Any]:
-    """Implement the L3A coordinator and specialist-agent workflow here.
-
-    The starter kit intentionally does not generate a fallback answer: submitting an
-    invented answer or evidence reference would violate the evidence contract.
-
-    ``gateway`` is idempotent and retries transient failures (see resilience.py):
-    - ``await gateway.call(...)`` raises ``GatewayError`` when a source stays unreachable;
-      the CLI then writes an ``insufficient_evidence`` fallback for the case.
-    - ``await gateway.try_call(...)`` returns a ``ToolOutcome`` instead, so an agent can
-      degrade (e.g. ``needs_investigation``) while keeping the evidence it did receive.
-    An optional LLM goes through ``llm_gateway.build_llm_gateway_from_env()`` and must always
-    be given a rule-based ``fallback``.
-    """
+    """Implement the L3A coordinator and specialist-agent workflow here."""
     del case, gateway, trace
     raise NotImplementedError("Implement the L3A multi-agent workflow in solve_case()")
