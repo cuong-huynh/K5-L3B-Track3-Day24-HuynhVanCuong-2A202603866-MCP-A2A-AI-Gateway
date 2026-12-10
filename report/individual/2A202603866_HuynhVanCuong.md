@@ -121,17 +121,67 @@ Hai kịch bản và cơ chế sửa trong `resilience.py`:
 
 Mỗi case: lời khách nói gì, agent nào gọi tool nào, `evidence_ref` nào, kết luận và confidence.
 
-### 3.1 Một case `insufficient_evidence`
+Ref trích từ lần chạy `final` (`results/runs.csv`, server không lỗi, đóng gói trong
+`submission/submission.zip`).
 
-<điền case_id và phân tích>
+### 3.1 Một case `insufficient_evidence`: `L3A_MOCK_007`
 
-### 3.2 Một case có `data_conflicts`
+- **Lời khách:** "I paid for order 17730abf… and never heard back. What happened?" Khách nói đã trả
+  tiền nhưng không nêu số tiền.
+- **Agent và tool:** coordinator giao `LOOKUP_ORDER` cho order-agent → `get_order` trả
+  `data.found = false` (ref `ev_MOCK_6aARJYdeUgUoLGCCa5NqxZkrnCWuCZ30`). Order-agent handoff
+  `ORDER_NOT_FOUND`; coordinator không giao tiếp cho payment/shipment vì không còn entity hợp lệ để
+  tra (gọi `get_payments` với một đơn không tồn tại chỉ thêm ref vô nghĩa).
+- **Kết luận:** `insufficient_evidence`, `needs_investigation`, confidence 0,3, hoàn 0 BRL,
+  `ESCALATE_TO_MANUAL_REVIEW`, trích đúng 1 ref là bằng chứng vắng mặt. Verifier PASS (kiểm
+  `insufficient_evidence` thì confidence ≤ 0,3 và refund = 0).
+- **Vì sao không phải `unsupported_claim`:** `unsupported_claim` cần evidence **nói ngược** lời
+  khách (ví dụ shipment ghi đã giao). Ở đây không có đơn nào để đối chiếu: không có evidence ủng
+  hộ cũng không có evidence phản bác lời "đã trả tiền". 9 case cùng mẫu (007, 019, 027, 028, 031,
+  036, 042, 061, 079) đều ra kết luận này.
 
-<điền case_id và phân tích>
+### 3.2 Một case có `data_conflicts`: `L3A_MOCK_021`
 
-### 3.3 Một case bạn làm sai hoặc không chắc
+- **Lời khách:** "arrived 22 days late. I want compensation."
+- **Agent và tool:**
+  - order-agent `get_order` (`ev_MOCK_OLddou2IQPexUw_HIGSCR_f6eQnsE56q`):
+    `order_delivered_customer_date = 2018-01-08 17:35:24`, hạn `2017-12-18`.
+  - shipment-agent `get_shipment` (`ev_MOCK_bhXKh5nU2jbzN7GMs5_Eh670Vr-y3zK2`):
+    `delivered_at = 2018-01-09 19:35:24`, bàn giao hãng `2017-11-29 18:59:01`, carrier `carrier_loggi`.
+  - Hai nguồn lệch nhau ở ngày giao → coordinator giao policy-agent tra `get_policy("data_sources")`
+    (`ev_MOCK_AiHKtDG1xzja2g6Jkcq3uDnoaLzcNeDS`): "Carrier tracking (shipment) is authoritative".
+  - policy-agent `get_policy("late_delivery")` (`ev_MOCK_Z2cEQJs7KF7YfFO2MfZH92qrIIyRIdab`):
+    trễ theo ngày lịch, hoàn tổng `freight_value`, bên chịu trách nhiệm theo mốc bàn giao.
+  - Vì đã trễ, order-agent `get_order_items` (`ev_MOCK_YZLTrVEi9f0tCmDT0jBAxX_PIGR6v6NO`):
+    `shipping_limit_date = 2017-12-04 03:31:44`, `freight_value = 14,10`.
+- **Kết luận:** chọn `shipment.delivered_at` (2018-01-09) → trễ 22 ngày lịch so với 2017-12-18
+  (khớp lời khách, nhưng tôi kết luận theo evidence chứ không theo con số khách nói). Bàn giao
+  2017-11-29 18:59 **trước** hạn seller 2017-12-04 03:31 → `late_delivery_logistics`, bên chịu
+  trách nhiệm `logistics_provider` / `carrier_loggi`, hoàn 14,10 BRL phí ship theo `order_id`.
+  `data_conflicts` ghi `field = delivered_at`, 2 nguồn, `selected_source = shipment.delivered_at`,
+  `resolution_code = CARRIER_TRACKING_AUTHORITATIVE`. Confidence hạ từ 0,9 xuống 0,85 vì có xung
+  đột nguồn (dù ở case này cả hai nguồn đều cho kết quả trễ).
 
-<điền case_id, vì sao sai hoặc không chắc, sẽ sửa thế nào>
+### 3.3 Một case tôi không chắc: `L3A_MOCK_043`
+
+- **Lời khách:** "product … is unavailable, but I paid R$ 61.19. I want my money back."
+- **Agent và tool:**
+  - refund-agent `get_refunds`: chưa có refund nào → handoff `NO_REFUND_RECORD`, không trích ref.
+  - order-agent `get_order` (`ev_MOCK_YU40inU7XoerOW9sMOs2vhgrxGahei3B`): `order_status = unavailable`.
+  - order-agent `get_order_items` (`ev_MOCK_q_SMRfDet2etlHlkGzbAIgXEqZDDkYWt`): `items: []`.
+  - payment-agent `get_payments` (`ev_MOCK_fiwc4BW8lBAdXaET-rUTWMp7TBFZ15Vm`): 1 capture 61,19 BRL.
+  - policy-agent `get_policy("refund")` (`ev_MOCK_0dddhP00eawU5c3BwO4-1_BOQATWyStJ`): hoàn toàn bộ
+    số đã capture, refund line theo `order_id`.
+- **Kết luận:** `unavailable_order_paid`, hoàn 61,19 BRL theo `order_id`, confidence 0,9.
+- **Chỗ không chắc:** `responsible_parties`. Policy `refund` chỉ nói số tiền và entity, không nói
+  ai chịu trách nhiệm. Về nghiệp vụ, hết hàng thường là lỗi seller, nhưng `items: []` nên không có
+  `seller_id`, và GUIDE yêu cầu không gọi `get_seller` với id đoán. Tôi chọn `platform` (bên giữ
+  tiền và phải hoàn) thay vì `seller` với `party_id = null`, để không vi phạm kiểm tra "seller chịu
+  trách nhiệm phải nằm trong `seller_ids`" của verifier. Lựa chọn tương tự (`platform`) cho
+  `canceled_order_paid` và `payment_mismatch`, và danh sách rỗng cho các case không có bên lỗi
+  (`valid_split_payment`, `unsupported_claim`, `refund_pending` trong hạn). Nếu scorer kỳ vọng
+  `seller`/`unknown`, 19 case huỷ/hết hàng (10 + 9) sẽ mất điểm ở field này. Cách sửa: hỏi coach quy ước,
+  hoặc thêm luật "chỉ gán seller khi có `seller_id` từ evidence, ngược lại `unknown`" và so điểm.
 
 ## 4. Giới hạn
 
@@ -139,16 +189,20 @@ Bài là **mô phỏng**. Với mỗi phần, nêu một hệ quả cụ thể c
 
 | Phần mô phỏng | Hệ quả cho kết luận |
 |---|---|
-| Dữ liệu theo cấu trúc Olist, có tình huống được tiêm thêm | <điền> |
-| Lời khiếu nại sinh từ mẫu câu | <điền> |
-| Gateway chạy local, lỗi tiêm ngẫu nhiên theo `--fault-rate` | <điền> |
-| Chấm bằng scorer so với đáp án có sẵn | <điền> |
+| Dữ liệu theo cấu trúc Olist, có tình huống được tiêm thêm | Refund, trừ trùng, thu thừa và xung đột nguồn là dữ liệu sinh: mỗi loại vấn đề có đúng 9 case (canceled 10) và các mẫu rất "sạch" (trùng = cùng `authorization_id` và cùng số tiền tuyệt đối). Luật cứng của tôi đạt 0 verifier downgrade trên bộ này, nhưng không chứng minh được gì với dữ liệu thật, nơi trùng có thể lệch vài centavo hoặc khác `authorization_id`. |
+| Lời khiếu nại sinh từ mẫu câu | 18 mẫu câu tiếng Anh cố định (chỉ thay mã đơn, số tiền, số ngày), nên vài regex trong `rules.read_claim` đủ để định tuyến 100/100 case. Với tin nhắn thật (tiếng Bồ Đào Nha, mơ hồ, nhiều vấn đề một lúc) bộ định tuyến này sẽ rơi vào nhánh `CLAIM_NOT_RECOGNISED` và cần LLM qua `llm_gateway.py` có rule fallback. |
+| Gateway chạy local, lỗi tiêm ngẫu nhiên theo `--fault-rate` | Lỗi là 503 độc lập, xác suất cố định, không có latency thật. Vì vậy công thức `F³` dự đoán đúng 2 fallback ở `fault=0.2`. Lỗi thật thường theo cụm (một dịch vụ sập vài phút): 3 lần retry với tổng backoff ≈ 1,5 s sẽ không đủ, số fallback sẽ cao hơn nhiều so với số đo ở đây. |
+| Chấm bằng scorer so với đáp án có sẵn | Scorer chấm theo allowed-value của từng field. Các quy ước không có trong policy (`responsible_parties` cho đơn huỷ, mã `reason_code`/`resolution_actions`) có thể lệch đáp án dù nghiệp vụ hợp lý (xem 3.3). Điểm cao chỉ chứng minh khớp quy ước của bộ chấm, không chứng minh chất lượng chăm sóc khách hàng thật. |
 
 ## 5. Ghi nhận hỗ trợ
 
-AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người đã trao đổi:
-
-<điền>
+- **AI:** dùng AI coding agent trong Cursor để đọc đề, khảo sát dữ liệu qua MCP, viết khung
+  `workflow.py` / `agents.py` / `rules.py` / `verifier.py`, chạy thí nghiệm và soạn nháp
+  `ARCHITECTURE.md` + báo cáo. Tôi kiểm tra lại luật nghiệp vụ với nội dung `get_policy`, đối chiếu
+  số liệu với `results/runs.csv` và tự chịu trách nhiệm giải thích từng dòng code.
+- **Tài liệu:** `README.md`, `docs/GUIDE.md`, `docs/mock-server.md`, `docs/resilience.md`,
+  `RUBRIC.md`, `contracts/scoring/scoring-policy-v2.json`, schema `l3a-output-v2`, `trace-event-v1`.
+- **Người:** không trao đổi với bạn học về bài này.
 
 ## 6. Bonus (nếu làm)
 

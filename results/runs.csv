@@ -4,3 +4,4 @@ at,note,solver,workflow_sha,cases,requests,server_calls,cache_hits,retries,failu
 2026-12-10T07:02:37Z,fault=0,workflow.solve_case,2af627b661ad,100,361,361,0,0,0,0
 2026-12-10T07:03:41Z,fault=0.05,workflow.solve_case,2af627b661ad,100,361,384,0,23,0,0
 2026-12-10T07:05:15Z,fault=0.2,workflow.solve_case,2af627b661ad,100,359,442,0,83,2,2
+2026-12-10T07:07:13Z,final,workflow.solve_case,2af627b661ad,100,361,361,0,0,0,0
